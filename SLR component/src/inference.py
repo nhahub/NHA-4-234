@@ -286,10 +286,19 @@ def _run_single_clip(args) -> None:
 def _run_continuous(args) -> None:
     import cv2
 
+    last_word = ""
+    last_confidence = 0.0
+    last_completed_sentence = ""
+
     def print_word(word: str, confidence: float) -> None:
+        nonlocal last_word, last_confidence
+        last_word = word
+        last_confidence = confidence
         print(f"  + word: {word}  ({confidence:.2f})")
 
     def print_sentence(sentence: str) -> None:
+        nonlocal last_completed_sentence
+        last_completed_sentence = sentence
         print(f"\n>>> SENTENCE COMPLETE: \"{sentence}\"\n"
               f"    (hand this string to the LLM refinement component)\n")
 
@@ -315,17 +324,68 @@ def _run_continuous(args) -> None:
         print(f"ERROR: could not open video source: {source}", file=sys.stderr)
         sys.exit(1)
 
-    print("Processing stream... (Ctrl+C to stop)")
+    window_name = "SLR Live Prediction"
+    print("Processing stream... (press 'q' to quit)")
     try:
         while True:
             ok, frame = cap.read()
             if not ok:
                 break
-            recognizer.process_frame(frame)
+            status = recognizer.process_frame(frame)
+            h, w = frame.shape[:2]
+
+            sentence = " ".join(recognizer.current_words) if recognizer.current_words else "(waiting for signs...)"
+
+            def put_text(img, text, pos, scale, color, thickness=1):
+                x, y = pos
+                cv2.putText(img, text, (x + 1, y + 1), cv2.FONT_HERSHEY_SIMPLEX,
+                            scale, (0, 0, 0), thickness + 1)
+                cv2.putText(img, text, (x, y), cv2.FONT_HERSHEY_SIMPLEX,
+                            scale, color, thickness)
+
+            y = 28
+            put_text(frame, "SENTENCE:", (14, y), 0.55, (180, 180, 180))
+            put_text(frame, sentence, (150, y), 0.55, (0, 255, 255))
+            y += 30
+
+            if last_completed_sentence:
+                put_text(frame, "COMPLETED:", (14, y), 0.55, (180, 180, 180))
+                put_text(frame, last_completed_sentence, (150, y), 0.55, (0, 255, 0))
+                y += 30
+
+            if last_word:
+                put_text(frame, "WORD:", (14, y), 0.55, (180, 180, 180))
+                put_text(frame, f"{last_word}  ({last_confidence:.2f})", (150, y),
+                         0.55, (0, 200, 255))
+                y += 30
+
+            state = status.get("state", "?")
+            hand_yes = ("collecting", "word_recognized", "repeat_suppressed",
+                        "low_confidence_discarded", "sentence_complete")
+            hand_no = ("idle", "skipped")
+            hand_info = "YES" if state in hand_yes else "NO" if state in hand_no else "?"
+            put_text(frame, "STATUS:", (14, y), 0.50, (180, 180, 180))
+            status_parts = [f"[{state.upper()}]"]
+            if state == "collecting":
+                status_parts.append(f"frames: {status.get('frames', 0)}")
+            put_text(frame, "  ".join(status_parts), (150, y), 0.50, (200, 200, 200))
+            y += 22
+
+            hand_color = (0, 255, 0) if hand_info == "YES" else (100, 100, 100)
+            put_text(frame, "HAND:", (14, y), 0.50, (180, 180, 180))
+            put_text(frame, hand_info, (150, y), 0.50, hand_color)
+
+            put_text(frame, "Press 'q' to quit", (w - 180, h - 14), 0.45, (120, 120, 120))
+
+            cv2.imshow(window_name, frame)
+
+            if cv2.waitKey(1) & 0xFF == ord('q'):
+                break
     except KeyboardInterrupt:
         pass
     finally:
         cap.release()
+        cv2.destroyAllWindows()
         recognizer.flush()
         recognizer.close()
 
