@@ -1,0 +1,47 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# Gender Detection Component — Master Configuration
+# Select environment: ENV=development | production (default: development)
+# ─────────────────────────────────────────────────────────────────────────────
+
+defaults:
+  component:
+    version: "1.0.0"
+
+  device:
+    preferred: "auto"
+
+  model_paths:
+    gender_classifier_weights: "vit_b16_gender_phase2.pth"
+
+  face_detection:
+    confidence_threshold: 0.85
+    multi_face_strategy: "largest"
+
+  frame_gate:
+    stride: 5
+    phash_size: 16
+    cache_hamming_threshold: 10
+    cache_resize_to: [64, 64]
+
+  inference:
+    use_fp16: false
+    warmup_on_init: true
+
+  result_smoother:
+    window_size: 10
+    min_confidence_to_include: 0.55
+
+# ── Environment overrides ─────────────────────────────────────────────────────
+
+development:
+  frame_gate:
+    stride: 5
+  inference:
+    use_fp16: false
+    warmup_on_init: false
+
+production:
+  frame_gate:
+    cache_hamming_threshold: 8
+  inference:
+    use_fp16: true

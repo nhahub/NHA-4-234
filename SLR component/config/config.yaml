@@ -1,0 +1,65 @@
+# config.yaml
+# Shared configuration for the Sign Language Recognition (SLR) component of the
+# multi-modal assistive pipeline (SLR -> LLM text correction -> gender-matched TTS).
+#
+# This follows the same config.yaml convention used by the other components in the pipeline:
+# one file, human-editable, loaded once at process start, no secrets stored here.
+
+model:
+  input_dim: 227          # 33 pose + 21 left-hand + 21 right-hand landmarks * (x,y,z) + 2 presence flags
+  d_model: 192
+  nhead: 4
+  num_layers: 4
+  dim_feedforward: 512
+  dropout: 0.2
+  num_classes: 100         # WLASL100
+  max_seq_len: 128         # must be >= data.sequence_length
+
+data:
+  sequence_length: 64      # fixed frame count every clip is resampled to (train + inference)
+  pose_landmarks: 33
+  hand_landmarks: 21
+  target_sample_fps: 30    # frame rate keypoints are extracted at when source video fps differs
+
+mediapipe:
+  # Paths are for reference; ensure_mediapipe_models() constructs them from models_dir.
+  pose_model_path: "models/pose_landmarker_lite.task"
+  hand_model_path: "models/hand_landmarker.task"
+  pose_model_url: "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task"
+  hand_model_url: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"
+  num_hands: 2
+  min_detection_confidence: 0.5
+  min_tracking_confidence: 0.5
+
+inference:
+  device: "cpu"           # always cpu (GPU is intentionally not used)
+  top_k: 3
+  confidence_threshold: 0.30  # predictions below this are flagged low-confidence, not discarded outright
+
+continuous:
+  # heuristic, pause-based segmentation for turning a stream of frames into a sentence.
+  # see inference.py / ContinuousSignRecognizer docstring for the reasoning + limitations.
+  pause_frames_threshold: 8        # ~0.27s @ 30fps of no detected hands -> end of one sign
+  sentence_end_frames_threshold: 45  # ~1.5s @ 30fps of no detected hands -> end of utterance
+  min_segment_frames: 10           # shorter segments are treated as noise and discarded
+  max_segment_frames: 90           # force-finalize a segment even without a pause (bounds latency)
+  confidence_threshold: 0.30       # predictions below this are not appended to the sentence
+  suppress_repeated_words: true    # avoid appending the same recognized word twice in a row
+  frame_step: 1                    # process every Nth frame (1=all, 2=every other, etc.) to reduce latency
+
+paths:
+  checkpoint: "models/best_model.pt"
+  label_map: "config/label_map.json"          # only needed if not embedded in the checkpoint
+  models_dir: "models"
+
+training:
+  batch_size: 32
+  epochs: 100
+  learning_rate: 0.0003
+  weight_decay: 0.0001
+  label_smoothing: 0.1
+  early_stopping_patience: 15
+  lr_scheduler: "cosine"    # cosine | plateau
+  grad_clip_norm: 1.0
+  val_split: 0.15           # only used if the dataset doesn't ship its own split
+  seed: 42

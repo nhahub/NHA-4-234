@@ -1,0 +1,32 @@
+
+# config_bilstm.yaml
+# BiLSTM configuration for the WLASL-100 SLR component.
+
+model:
+  input_dim: 227          # 33 pose + 21 left-hand + 21 right-hand landmarks * (x,y,z) + 2 presence flags
+  hidden_dim: 256
+  num_layers: 2
+  dropout: 0.3
+  bidirectional: true
+  num_classes: 100         # WLASL100
+
+data:
+  sequence_length: 64      # fixed frame count every clip is resampled to
+  pose_landmarks: 33
+  hand_landmarks: 21
+
+training:
+  batch_size: 32
+  epochs: 100
+  learning_rate: 0.0003
+  weight_decay: 0.0001
+  label_smoothing: 0.1
+  early_stopping_patience: 15
+  lr_scheduler: "cosine"
+  grad_clip_norm: 1.0
+  val_split: 0.15
+  seed: 42
+
+paths:
+  checkpoint: "checkpoints/best_model_bilstm.pt"
+  label_map: "checkpoints/label_map.json"

@@ -1,0 +1,52 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Virtual environments
+venv/
+.venv/
+
+# IDE
+.idea/
+.vscode/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Model weights & checkpoints
+*.pt
+*.pth
+*.onnx
+*.caffemodel
+*.prototxt
+*.task
+
+# Data files
+*.json
+
+# Outputs
+output/
+results/
+demos/output/
+
+# Environment
+.env
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Media
+*.mp4
+*.avi
+*.mov
+*.wav
+*.png
+*.jpg
+*.jpeg
+*.gif
