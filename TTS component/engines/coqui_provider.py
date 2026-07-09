@@ -1,4 +1,5 @@
 import os
+import sys
 import logging
 from engines.base import BaseProvider
 
@@ -22,6 +23,30 @@ class CoquiProvider(BaseProvider):
     def _load_model(self):
         if self._model is not None:
             return
+        # Ensure espeak-ng binary is in PATH (works on both Linux and Windows)
+        espeak_dir_candidates = []
+        if os.name == "nt":
+            espeak_dir_candidates = [
+                r"D:\DEPI\Silentia Final\NHA-4-234\TTS component\espeak-ng-old\eSpeak NG",
+                r"C:\Program Files\eSpeak NG",
+            ]
+        for d in espeak_dir_candidates:
+            exe = os.path.join(d, "espeak-ng.exe" if os.name == "nt" else "espeak-ng")
+            if os.path.isfile(exe) and d not in os.environ.get("PATH", ""):
+                os.environ["PATH"] = d + os.pathsep + os.environ.get("PATH", "")
+                break
+        # Ensure espeak-ng data directory is set
+        if not os.environ.get("ESPEAK_DATA_DIR"):
+            data_candidates = [r"D:\usr\share\espeak-ng-data"]
+            if os.name == "nt":
+                for d in espeak_dir_candidates:
+                    dd = os.path.join(d, "espeak-ng-data")
+                    if os.path.isdir(dd):
+                        data_candidates.insert(0, dd)
+            for c in data_candidates:
+                if os.path.isdir(c):
+                    os.environ["ESPEAK_DATA_DIR"] = c
+                    break
         try:
             from TTS.api import TTS
             logger.info("Loading Coqui TTS model: %s", MODEL_NAME)
@@ -70,10 +95,18 @@ class CoquiProvider(BaseProvider):
         if cache:
             model_path = os.path.join(cache, "tts_models--en--vctk--vits")
         else:
+            # Linux: ~/.local/share/tts/...  Windows: %LOCALAPPDATA%/tts/...
             model_path = os.path.join(
                 os.path.expanduser("~"), ".local", "share", "tts",
                 "tts_models--en--vctk--vits",
             )
+            if not os.path.isdir(model_path):
+                local_app_data = os.environ.get("LOCALAPPDATA", "")
+                if local_app_data:
+                    model_path = os.path.join(
+                        local_app_data, "tts",
+                        "tts_models--en--vctk--vits",
+                    )
         return os.path.isdir(model_path)
 
     def list_voices(self) -> dict:

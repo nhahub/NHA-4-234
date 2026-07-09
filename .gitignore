@@ -50,3 +50,8 @@ demos/output/
 *.jpg
 *.jpeg
 *.gif
+
+# Temp files
+**/tmp/
+**/espeak-ng/
+**/espeak-ng-old/

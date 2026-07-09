@@ -17,10 +17,12 @@ virtual environment is required.  No existing component code is modified.
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import os
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -64,7 +66,10 @@ class SilentiaOrchestrator:
     def _python(self, comp: str) -> str:
         """Return the path to the component's venv python binary."""
         venv = self._cfg["components"][comp]["venv"]
-        return os.path.join(self._resolve(venv), "bin", "python")
+        venv_path = self._resolve(venv)
+        if os.name == "nt":
+            return os.path.join(venv_path, "Scripts", "python.exe")
+        return os.path.join(venv_path, "bin", "python")
 
     def _timeout(self, comp: str) -> int:
         return self._cfg["timeouts_seconds"].get(comp, 300)
@@ -76,14 +81,13 @@ class SilentiaOrchestrator:
     def run(self, input_: PipelineInput) -> PipelineResult:
         start = time.time()
 
-        # ---- Webcam mode: capture to temp file first ----
-        video_path = input_.video_path
+        # ---- Webcam mode: full real-time pipeline ----
         if input_.mode == ProcessingMode.WEBCAM:
-            print(f"[orch] Capturing {input_.webcam_duration_sec}s from webcam {input_.webcam_id}...")
-            video_path = self._capture_webcam(input_)
-            if not video_path:
-                return self._fail_result("Webcam capture failed")
+            print(f"[orch] Starting real-time pipeline (webcam {input_.webcam_id})...")
+            return self._run_realtime_pipeline(input_)
 
+        # ---- File mode: sequential phases ----
+        video_path = input_.video_path
         print(f"[orch] Phase 1 — Vision + SLR (parallel)")
         vision_res, slr_res = self._phase1_parallel(video_path, input_)
 
@@ -137,6 +141,7 @@ class SilentiaOrchestrator:
         if c.get("config_path"):
             cmd += ["--config", self._resolve(c["config_path"])]
 
+        print(f"[orch]   Vision: starting (loading models may take a moment)...")
         try:
             proc = subprocess.run(
                 cmd, cwd=self._resolve(c["root"]),
@@ -166,6 +171,7 @@ class SilentiaOrchestrator:
             else:
                 result = {"label": "no_face", "confidence": 0.0, "total_frames": 0}
 
+            print(f"[orch]   Vision: done ({elapsed/1000:.1f}s, label={result['label']})")
             return StageResult("completed", result=result, latency_ms=elapsed)
 
         except subprocess.TimeoutExpired:
@@ -179,6 +185,7 @@ class SilentiaOrchestrator:
         out_path = os.path.join(self._tmp_dir, f"slr_{input_.session_id}.json")
         adapter = os.path.join(self._config_dir, "adapters", "run_slr_adapter.py")
 
+        print(f"[orch]   SLR: starting (loading models may take a moment)...")
         cmd = [
             self._python("slr"),
             adapter,
@@ -222,6 +229,7 @@ class SilentiaOrchestrator:
                 "top_k": data.get("top_k", []),
                 "words": data.get("words", []),
             }
+            print(f"[orch]   SLR: done ({elapsed/1000:.1f}s, text='{result['text']}')")
             return StageResult("completed", result=result, latency_ms=elapsed)
 
         except subprocess.TimeoutExpired:
@@ -316,6 +324,7 @@ class SilentiaOrchestrator:
             "--mode", input_.tts_output_mode,
             "--output", output_wav,
             "--speed", str(input_.tts_speed),
+            "--provider", "coqui",
         ]
 
         try:
@@ -355,15 +364,97 @@ class SilentiaOrchestrator:
             return StageResult("failed", error=f"{type(e).__name__}: {e}")
 
     # ------------------------------------------------------------------
-    # Webcam capture
+    # Real-time webcam pipeline (Vision + SLR + LLM + TTS concurrent)
     # ------------------------------------------------------------------
 
-    def _capture_webcam(self, input_: PipelineInput) -> Optional[str]:
+    def _run_realtime_pipeline(self, input_: PipelineInput) -> PipelineResult:
+        """Full real-time pipeline for webcam mode: captures video while running
+        Vision and SLR inline on each frame.  Whenever SLR detects a complete
+        sentence, LLM refinement and TTS synthesis are dispatched as background
+        threads so the capture loop is never blocked."""
         out_path = os.path.join(self._tmp_dir, f"webcam_{input_.session_id}.mp4")
+
+        # Add component paths so we can import inline
+        vision_root = self._resolve(self._cfg["components"]["vision"]["root"])
+        slr_root = self._resolve(self._cfg["components"]["slr"]["root"])
+        sys.path.insert(0, vision_root)
+        sys.path.insert(0, os.path.join(slr_root, "src"))
+
+        # Import components (heavy deps loaded once)
+        from engine.component import GenderDetectionComponent
+        from inference import ContinuousSignRecognizer
+
+        # ---- Initialize Vision ----
+        print("[orch]   Loading Vision model...")
+        vc = self._cfg["components"]["vision"]
+        try:
+            vision = GenderDetectionComponent.from_config(
+                path=self._resolve(vc["config_path"]) if vc.get("config_path") else None,
+                env=vc.get("env", "development"),
+            )
+        except Exception as e:
+            print(f"[orch]   Vision init failed: {e}")
+            return PipelineResult(False,
+                StageResult("failed", error=f"Vision init: {e}"),
+                StageResult("failed"), StageResult("skipped"), StageResult("skipped"),
+                error=f"Vision init: {e}")
+
+        # ---- Initialize SLR with real-time callbacks ----
+        print("[orch]   Loading SLR model...")
+        sc = self._cfg["components"]["slr"]
+        all_words: list = []
+        completed_sentences: list = []
+
+        # Thread-safe shared state for background LLM+TTS
+        llm_tts_results: list = []
+        llm_tts_lock = threading.Lock()
+        executor = ThreadPoolExecutor(max_workers=2)
+        sentence_counter = itertools.count(start=1)
+        capture_gender = "no_face"          # updated by Vision each frame, read by callback
+
+        def _on_word(word: str, confidence: float) -> None:
+            all_words.append({"word": word, "confidence": confidence})
+
+        def _on_sentence_complete(sentence: str) -> None:
+            completed_sentences.append(sentence)
+            idx = next(sentence_counter)
+            gender = capture_gender
+            print(f"[orch]   Sentence #{idx}: \"{sentence}\" — dispatching LLM+TTS")
+            executor.submit(
+                self._process_realtime_sentence,
+                sentence, gender, input_, idx,
+                llm_tts_results, llm_tts_lock,
+            )
+
+        try:
+            slr = ContinuousSignRecognizer(
+                checkpoint_path=self._resolve(sc["checkpoint"]),
+                label_map_path=self._resolve(sc["label_map"]) if sc.get("label_map") else None,
+                models_dir=self._resolve(sc["models_dir"]),
+                device=sc.get("device", "cpu"),
+                on_word_recognized=_on_word,
+                on_sentence_complete=_on_sentence_complete,
+            )
+            if not slr.ready:
+                raise RuntimeError(slr.init_error)
+        except Exception as e:
+            print(f"[orch]   SLR init failed: {e}")
+            return PipelineResult(False,
+                StageResult("completed"),                   # vision loaded
+                StageResult("failed", error=f"SLR init: {e}"),
+                StageResult("skipped"), StageResult("skipped"),
+                error=f"SLR init: {e}")
+
+        print("[orch] Models loaded. Starting real-time capture+processing — press Q to stop...")
+
+        # ---- Capture + process loop ----
         cap = cv2.VideoCapture(input_.webcam_id)
         if not cap.isOpened():
             print(f"[orch] ERROR: cannot open webcam {input_.webcam_id}", file=sys.stderr)
-            return None
+            return PipelineResult(False,
+                StageResult("failed", error="Cannot open webcam"),
+                StageResult("failed"), StageResult("skipped"), StageResult("skipped"),
+                error="Cannot open webcam")
 
         fps = cap.get(cv2.CAP_PROP_FPS) or 30
         w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or 640
@@ -371,18 +462,216 @@ class SilentiaOrchestrator:
         fourcc = cv2.VideoWriter_fourcc(*"mp4v")
         writer = cv2.VideoWriter(out_path, fourcc, fps, (w, h))
 
-        total = int(fps * input_.webcam_duration_sec)
-        print(f"[orch] Recording {total} frames ({input_.webcam_duration_sec}s @ {fps:.1f} fps)...")
-        for i in range(total):
+        start_time = time.time()
+        frame_count = 0
+        last_gender = "no_face"
+        last_confidence = 0.0
+        last_face_box = None
+
+        while True:
             ret, frame = cap.read()
             if not ret:
                 break
+
             writer.write(frame)
 
+            # ---- Vision ----
+            vresult = vision.process_frame(frame, frame_count)
+            frame_dict = vresult.to_dict()
+            if frame_dict.get("label") in ("male", "female"):
+                last_gender = frame_dict["label"]
+                last_confidence = frame_dict.get("confidence", 0.0)
+                capture_gender = last_gender   # visible to sentence callback
+                bbox = frame_dict.get("face_bbox")
+                if bbox:
+                    last_face_box = (int(bbox["x1"]), int(bbox["y1"]), int(bbox["x2"]), int(bbox["y2"]))
+
+            # Draw face bounding box + gender
+            if last_face_box:
+                x1, y1, x2, y2 = last_face_box
+                color = (255, 180, 0) if last_gender == "male" else (255, 80, 120)
+                cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+                label = f"{last_gender.upper()}  {last_confidence:.0%}"
+                cv2.putText(frame, label, (x1, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
+
+            # ---- SLR ----
+            slr.process_frame(frame)
+
+            # ---- HUD overlay ----
+            elapsed = time.time() - start_time
+            lines = [
+                f"Recording {elapsed:.0f}s — press Q to stop",
+                f"Gender: {last_gender.upper()}  ({last_confidence:.0%})",
+                f"Words: {'  '.join(w['word'] for w in all_words[-6:])}",
+            ]
+            if completed_sentences:
+                lines.append(f"Sentences: {len(completed_sentences)} dispatched to LLM+TTS")
+            for i, line in enumerate(lines):
+                cv2.putText(frame, line, (10, 30 + i * 28),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
+
+            cv2.imshow("Silentia — Real-time Pipeline (press Q to stop)", frame)
+            if cv2.waitKey(1) & 0xFF == ord('q'):
+                break
+
+            frame_count += 1
+
+        # ---- Cleanup ----
         cap.release()
         writer.release()
-        print(f"[orch] Webcam capture -> {out_path}")
-        return out_path
+        cv2.destroyAllWindows()
+        slr.flush()      # may trigger final on_sentence_complete
+        slr.close()
+
+        elapsed_total = time.time() - start_time
+        print(f"[orch] Webcam capture -> {out_path} ({elapsed_total:.1f}s)")
+        print(f"[orch] Waiting for background LLM+TTS tasks to finish...")
+
+        # ---- Wait for all background tasks ----
+        executor.shutdown(wait=True)
+
+        # ---- Build combined results ----
+        vision_res = StageResult("completed", result={
+            "label": last_gender,
+            "confidence": last_confidence,
+            "total_frames": frame_count,
+            "fps": fps,
+        })
+
+        slr_text = " ".join(w["word"] for w in all_words) if all_words else ""
+        slr_res = StageResult("completed", result={
+            "text": slr_text,
+            "words": all_words,
+        })
+
+        with llm_tts_lock:
+            all_corrected = [r["corrected_text"] for r in llm_tts_results if r.get("corrected_text")]
+            tts_paths = [r["audio_path"] for r in llm_tts_results if r.get("audio_path")]
+
+        final_text = " ".join(all_corrected) if all_corrected else ""
+        last_audio = tts_paths[-1] if tts_paths else None
+
+        llm_res = StageResult("completed" if all_corrected else "skipped", result={
+            "corrected_text": final_text,
+            "sentence_count": len(completed_sentences),
+        })
+
+        tts_res = StageResult("completed" if last_audio else "skipped", result={
+            "audio_path": last_audio,
+            "audio_count": len(tts_paths),
+        })
+
+        success = (
+            vision_res.status == "completed"
+            and slr_res.status == "completed"
+            and llm_res.status in ("completed", "skipped")
+            and tts_res.status in ("completed", "skipped")
+        )
+
+        return PipelineResult(
+            success=success, vision=vision_res, slr=slr_res,
+            llm=llm_res, tts=tts_res,
+        )
+
+    # ------------------------------------------------------------------
+    # Background sentence processing (LLM + TTS for one sentence)
+    # ------------------------------------------------------------------
+
+    def _process_realtime_sentence(
+        self, sentence: str, gender: str, input_: PipelineInput, idx: int,
+        results_list: list, lock: threading.Lock,
+    ) -> None:
+        """Run LLM → TTS for a single sentence in a background thread.
+        Uses subprocess calls so each component can use its own venv/dependencies."""
+        t0 = time.time()
+        session_id = input_.session_id
+
+        # ---- LLM (subprocess) ----
+        c = self._cfg["components"]["llm"]
+        llm_out = os.path.join(self._tmp_dir, f"llm_realtime_{session_id}_{idx}.txt")
+
+        cmd = [
+            self._python("llm"),
+            c["script"],
+            "--text", sentence,
+            "--output", llm_out,
+        ]
+
+        corrected = ""
+        try:
+            proc = subprocess.run(
+                cmd, cwd=self._resolve(c["root"]),
+                capture_output=True, text=True,
+                timeout=self._timeout("llm"),
+            )
+            if proc.returncode == 0:
+                if os.path.exists(llm_out):
+                    with open(llm_out) as f:
+                        corrected = f.read().strip()
+                else:
+                    corrected = proc.stdout.strip()
+            else:
+                print(f"[orch]   [sentence #{idx}] LLM error: {proc.stderr[:200]}")
+        except subprocess.TimeoutExpired:
+            print(f"[orch]   [sentence #{idx}] LLM timed out")
+        except Exception as e:
+            print(f"[orch]   [sentence #{idx}] LLM exception: {e}")
+
+        # ---- TTS (subprocess) ----
+        audio_path = None
+        if corrected:
+            c2 = self._cfg["components"]["tts"]
+            audio_path = os.path.join(
+                self._resolve(c2["root"]), "output",
+                f"silentia_realtime_{session_id}_{idx}.wav",
+            )
+            os.makedirs(os.path.dirname(audio_path), exist_ok=True)
+
+            cmd2 = [
+                self._python("tts"),
+                c2["script"],
+                "--text", corrected,
+                "--gender", gender,
+                "--mode", input_.tts_output_mode,
+                "--output", audio_path,
+                "--speed", str(input_.tts_speed),
+                "--provider", "coqui",
+            ]
+
+            try:
+                proc2 = subprocess.run(
+                    cmd2, cwd=self._resolve(c2["root"]),
+                    capture_output=True, text=True,
+                    timeout=self._timeout("tts"),
+                )
+                if proc2.returncode != 0:
+                    print(f"[orch]   [sentence #{idx}] TTS error: {proc2.stderr[:200]}")
+                    audio_path = None
+            except subprocess.TimeoutExpired:
+                print(f"[orch]   [sentence #{idx}] TTS timed out")
+                audio_path = None
+            except Exception as e:
+                print(f"[orch]   [sentence #{idx}] TTS exception: {e}")
+                audio_path = None
+
+            if audio_path and not os.path.exists(audio_path):
+                print(f"[orch]   [sentence #{idx}] TTS output not found")
+                audio_path = None
+
+        elapsed = (time.time() - t0) * 1000
+        result = {
+            "sentence_idx": idx,
+            "original_text": sentence,
+            "corrected_text": corrected,
+            "audio_path": audio_path,
+            "gender_used": gender,
+            "latency_ms": elapsed,
+        }
+
+        with lock:
+            results_list.append(result)
+
+        print(f"[orch]   Sentence #{idx} done ({elapsed:.0f}ms) — \"{corrected[:60] or '(empty)'}\"")
 
     # ------------------------------------------------------------------
     # Cleanup / helpers
@@ -433,7 +722,10 @@ def main():
         parser.error("Use --video or --webcam, not both")
 
     mode = ProcessingMode.WEBCAM if args.webcam is not None else ProcessingMode.FILE
-    slr_mode = SLRMode(args.slr_mode) if args.slr_mode else SLRMode.SINGLE
+    if args.slr_mode:
+        slr_mode = SLRMode(args.slr_mode)
+    else:
+        slr_mode = SLRMode.CONTINUOUS if mode == ProcessingMode.WEBCAM else SLRMode.SINGLE
 
     pipe_input = PipelineInput(
         video_path=args.video,

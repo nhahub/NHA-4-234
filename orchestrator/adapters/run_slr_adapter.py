@@ -103,11 +103,12 @@ def _run_continuous() -> dict:
     recognizer.flush()
     recognizer.close()
 
-    # If no sentence was detected via end-of-utterance pause, use whatever
-    # words were accumulated as the sentence.
-    if not output["success"] and output["words"]:
+    # Build the final sentence from all accumulated words.
+    # This handles concatenated videos where each sign triggers
+    # on_sentence_complete individually (overwriting previous sentences).
+    if output["words"]:
         output["sentence"] = " ".join(w["word"] for w in output["words"])
-        output["success"] = bool(output["words"])
+        output["success"] = True
 
     return output
 

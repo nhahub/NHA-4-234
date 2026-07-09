@@ -47,7 +47,10 @@ from typing import Any, Callable, Dict, List, Optional
 
 import numpy as np
 
-from sign_language_model import SignLanguageRecognizer, KeypointExtractor, ensure_mediapipe_models
+try:
+    from sign_language_model import SignLanguageRecognizer, KeypointExtractor, ensure_mediapipe_models
+except ImportError:
+    from src.sign_language_model import SignLanguageRecognizer, KeypointExtractor, ensure_mediapipe_models
 
 
 # ========================================================================================
